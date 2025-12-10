@@ -10,6 +10,7 @@ from io import BytesIO
 from datetime import datetime
 
 # --- 1. DEPENDENCY CHECK ---
+# We wrap imports in try/except to give friendly errors if libraries are missing.
 try:
     import streamlit as st
     import requests
@@ -23,10 +24,13 @@ except ImportError:
     sys.exit(1)
 
 # --- 2. SECURITY & CONFIGURATION ---
+# Prevent Decompression Bomb Attacks: 
+# Malicious or corrupted images can report massive dimensions (e.g. 50k x 50k pixels)
+# to crash the server. We limit this to ~178 MP.
 Image.MAX_IMAGE_PIXELS = 178_956_970 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+ImageFile.LOAD_TRUNCATED_IMAGES = True # Allow loading partially corrupted JPEGs
 
-# Log Rotation
+# Set up Rotating Logs to avoid filling up disk space
 log_handler = logging.handlers.RotatingFileHandler(
     "destroyer.log", maxBytes=5_000_000, backupCount=5
 )
@@ -36,6 +40,7 @@ logging.basicConfig(
     handlers=[log_handler]
 )
 
+# Streamlit Page Config - Sets the tab title and wide layout
 st.set_page_config(
     page_title="Immich Duplicate Destroyer (Pro)", 
     layout="wide", 
@@ -43,18 +48,19 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+# Constants
 SESSION_FILE = "prod_session.json"
 CONFIG_FILE = ".immich_config.json"
-TEMP_DIR = "temp_thumbs"
-# REQUEST_TIMEOUT = (ConnectTimeout, ReadTimeout)
-REQUEST_TIMEOUT = (5, 30) 
-LARGE_FILE_THRESHOLD_MB = 25
-BURST_TIME_THRESHOLD = 1.0
+TEMP_DIR = "temp_thumbs" # Folder to cache thumbnails during scan
+REQUEST_TIMEOUT = (5, 30) # (Connect timeout, Read timeout)
+LARGE_FILE_THRESHOLD_MB = 25 # If >25MB, we fetch preview instead of original to save RAM
+BURST_TIME_THRESHOLD = 1.0 # Seconds between photos to count as a "Burst" sequence
 
 if not os.path.exists(TEMP_DIR):
     os.makedirs(TEMP_DIR)
 
-# --- FUNNY LOADING GIFS ---
+# --- ANIMATION ASSETS ---
+# Used for the center-screen loading animation
 FUNNY_GIFS = [
     "https://media.giphy.com/media/JIX9t2j0ZTN9S/giphy.gif",
     "https://media.giphy.com/media/unQ3IJU2RG7UOJyNOt/giphy.gif",
@@ -63,7 +69,7 @@ FUNNY_GIFS = [
     "https://media.giphy.com/media/APqEbxBsVqlW/giphy.gif",
 ]
 
-# --- SUPER MODERN CSS ---
+# --- CUSTOM CSS (CYBERPUNK / GLASSMORPHISM) ---
 st.markdown("""
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
@@ -76,7 +82,7 @@ st.markdown("""
         background: radial-gradient(circle at top right, #1e293b, #0f172a);
     }
     
-    /* GLASSMORPHISM */
+    /* GLASSMORPHISM CONTAINERS */
     .css-1r6slb0, .css-12oz5g7, div[data-testid="stExpander"], div[data-testid="stForm"] {
         background: rgba(30, 41, 59, 0.7) !important;
         backdrop-filter: blur(12px);
@@ -86,7 +92,7 @@ st.markdown("""
         box-shadow: 0 4px 30px rgba(0, 0, 0, 0.1);
     }
 
-    /* RADAR SCANNER ANIMATION */
+    /* CSS SCANNER ANIMATION (No external images required) */
     .scanner-box {
         position: relative;
         width: 100%;
@@ -123,7 +129,7 @@ st.markdown("""
         100% { transform: translateY(100%); }
     }
 
-    /* BUTTONS */
+    /* BUTTON STYLING */
     .stButton>button {
         width: 100%; border-radius: 12px; height: 3.5em; font-weight: 700; font-size: 1rem;
         border: none; transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); text-transform: uppercase;
@@ -143,6 +149,7 @@ st.markdown("""
         border-color: #cbd5e1; color: #fff; background: rgba(255,255,255,0.05);
     }
     
+    /* WINNER BADGES */
     .winner-badge {
         background: linear-gradient(90deg, #059669 0%, #10b981 100%);
         color: white; padding: 10px 20px; border-radius: 30px;
@@ -158,6 +165,7 @@ st.markdown("""
         border: 1px solid rgba(255,255,255,0.2);
     }
 
+    /* COMPARISON TABLE */
     .comp-table { width: 100%; border-collapse: separate; border-spacing: 0 8px; margin: 10px 0; color: #e2e8f0; }
     .comp-table tr { background: rgba(255,255,255,0.03); transition: background 0.2s; }
     .comp-table tr:hover { background: rgba(255,255,255,0.06); }
@@ -169,7 +177,7 @@ st.markdown("""
     .comp-table .val-lose { color: #64748b; font-weight: 500; }
     img { border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
     
-    /* Connection Status */
+    /* Connection Status Badge */
     .status-connected {
         color: #34d399; font-weight: bold; border: 1px solid #059669; 
         background: rgba(5, 150, 105, 0.1); padding: 8px; border-radius: 8px; text-align: center;
@@ -187,6 +195,7 @@ if 'auth_config' not in st.session_state: st.session_state.auth_config = {}
 # --- 3. ROBUST NETWORKING ---
 
 def make_session():
+    """ Creates a requests session with auto-retry logic for network stability """
     s = requests.Session()
     retry = Retry(
         total=5, connect=5, read=5, status=5, 
@@ -204,6 +213,7 @@ HTTP = make_session()
 # --- 4. CONFIG & AUTH MANAGEMENT ---
 
 def load_config():
+    """ Loads credentials from local file OR Environment Variables (Secured for EXE) """
     env_url = os.getenv("IMMICH_URL")
     env_key = os.getenv("IMMICH_API_KEY")
     config = {}
@@ -218,6 +228,7 @@ def load_config():
     return config
 
 def save_config_securely(url, key):
+    """ Saves config locally and sets file permissions to User-Only (0o600) """
     try:
         with open(CONFIG_FILE, 'w') as f:
             json.dump({"url": url, "key": key}, f)
@@ -231,22 +242,22 @@ def save_config_securely(url, key):
 def verify_connection(url, key):
     """
     Robust connection verifier with detailed error messages.
-    Returns: (bool success, str result_message)
+    Steps:
+    1. Clean URL
+    2. Try simple network ping
+    3. Try authentication endpoint
     """
     try:
         clean = clean_immich_url(url)
         headers = get_headers(key)
         
         # 1. NETWORK CHECK (Ping)
-        # Try a lightweight public endpoint first to check if server is reachable
         try:
-            # /api/server-info/ping is common, but may not exist on all versions.
-            # We treat connection errors here as critical network failures.
             HTTP.get(f"{clean}/api/server-info/ping", timeout=3)
         except requests.exceptions.ConnectionError:
             return False, f"❌ Network Error: Could not reach {clean}. Check IP/Port."
         except:
-            pass # Continue to auth check if ping fails (some servers hide it)
+            pass 
 
         # 2. AUTH CHECK
         r = HTTP.get(f"{clean}/api/user/me", headers=headers, timeout=5)
@@ -256,7 +267,7 @@ def verify_connection(url, key):
         elif r.status_code == 401:
             return False, "❌ Authentication Failed: Invalid API Key."
         elif r.status_code == 404:
-            # Try fallback for older Immich versions
+            # Fallback for older APIs
             r_old = HTTP.get(f"{clean}/api/users/me", headers=headers, timeout=5)
             if r_old.status_code == 200:
                 return True, clean
@@ -290,6 +301,7 @@ def clean_immich_url(url):
     return url
 
 def refresh_asset_metadata(asset_id, url_base, api_key):
+    """ Fetches fresh metadata for comparison to avoid stale 0x0 size data """
     try:
         url = f"{url_base}/api/assets/{asset_id}"
         r = HTTP.get(url, headers=get_headers(api_key), timeout=5)
@@ -300,6 +312,13 @@ def refresh_asset_metadata(asset_id, url_base, api_key):
     return None
 
 def calculate_visual_metrics(img):
+    """ 
+    Smart Analysis Engine:
+    1. Resize massive images to 2048px to prevent OOM
+    2. Convert to Grayscale
+    3. Calculate Brightness (Mean)
+    4. Calculate Sharpness (Laplacian Variance of edges)
+    """
     if not img: return 0, 0
     try:
         if img.width > 2048 or img.height > 2048:
@@ -316,6 +335,12 @@ def calculate_visual_metrics(img):
         return 0, 0
 
 def fetch_image_for_display(asset, url_base, api_key):
+    """
+    Intelligent Fetcher:
+    - If VIDEO -> Fetch Thumbnail.
+    - If PHOTO > 25MB -> Fetch High-Res Preview (Save RAM).
+    - If PHOTO < 25MB -> Fetch Original (Best Quality).
+    """
     aid = asset.get('id')
     headers = get_headers(api_key)
     is_video = asset.get('type') == 'VIDEO'
@@ -357,22 +382,31 @@ def fetch_image_for_display(asset, url_base, api_key):
     return None, 0
 
 def fetch_and_hash(asset, url_base, api_key):
+    """ 
+    Optimized Hashing for Scanning:
+    - Uses 'preview' thumbnail to speed up download.
+    - Resizes to 32x32 for Phash (Standard for 64-bit hash, light on CPU).
+    """
     aid = asset.get('id')
     if not aid or asset.get('type') not in ('IMAGE', 'PHOTO', 'VIDEO'): 
         return None
     local_path = os.path.join(TEMP_DIR, f"{aid}_thumb.jpg")
     img = None
     try:
+        # Check Cache
         if os.path.exists(local_path):
             try:
                 with Image.open(local_path) as im: img = im.copy()
             except: pass
+        
+        # Download if not cached
         if img is None:
             headers = get_headers(api_key)
             url = f"{url_base}/api/assets/{aid}/thumbnail?format=JPEG&size=preview"
             try:
                 r = HTTP.get(url, headers=headers, timeout=10)
                 if r.status_code != 200:
+                     # Fallback for older API
                      url = f"{url_base}/api/asset/thumbnail/{aid}?format=JPEG"
                      r = HTTP.get(url, headers=headers, timeout=10)
                 if r.status_code == 200:
@@ -380,6 +414,8 @@ def fetch_and_hash(asset, url_base, api_key):
                     with open(local_path, "wb") as f: f.write(r.content)
             except:
                 return None
+        
+        # Hash
         if img:
             img_small = ImageOps.exif_transpose(img).convert("RGB").resize((32, 32), Image.Resampling.BILINEAR)
             ph = imagehash.phash(img_small, hash_size=8)
@@ -397,6 +433,15 @@ def parse_date(date_str):
         return None
 
 def analyze_winner(asset_a, asset_b, sharp_a=0, sharp_b=0, bright_a=0, bright_b=0):
+    """
+    The BRAIN of the operation. Decides which image is 'better'.
+    Priorities:
+    1. Burst Detection (Time delta < 1s) -> Prioritize Sharpness heavily.
+    2. Resolution -> Higher is better.
+    3. File Size -> Higher implies less compression.
+    4. Duration (Video) -> Longer is better.
+    5. Format -> RAW > HEIC > JPG.
+    """
     score_a = 0
     score_b = 0
     reasons = []
@@ -414,16 +459,19 @@ def analyze_winner(asset_a, asset_b, sharp_a=0, sharp_b=0, bright_a=0, bright_b=
     res_b, size_b, name_b, dur_b, date_b = get_meta(asset_b)
     is_video = asset_a.get('type') == 'VIDEO'
 
+    # Check for Burst (Time delta < 1s)
     is_burst = False
     if date_a and date_b:
         delta = abs((date_a - date_b).total_seconds())
         if delta < BURST_TIME_THRESHOLD:
             is_burst = True
 
+    # 1. SHARPNESS
     if not is_video and (sharp_a > 10 or sharp_b > 10):
         diff = abs(sharp_a - sharp_b)
         avg = (sharp_a + sharp_b) / 2
         pct_diff = (diff / avg) * 100 if avg > 0 else 0
+        # If burst, we are extremely sensitive to sharpness (10% diff matters)
         threshold = 10 if is_burst else 15
         if pct_diff > threshold:
             weight = 5 if is_burst else 4
@@ -434,6 +482,7 @@ def analyze_winner(asset_a, asset_b, sharp_a=0, sharp_b=0, bright_a=0, bright_b=
                 score_b += weight
                 reasons.append(f"Right is sharper (+{int(pct_diff)}%)")
 
+    # 2. RESOLUTION
     if res_a > res_b:
         score_a += 3
         reasons.append("Left has higher resolution")
@@ -441,6 +490,7 @@ def analyze_winner(asset_a, asset_b, sharp_a=0, sharp_b=0, bright_a=0, bright_b=
         score_b += 3
         reasons.append("Right has higher resolution")
 
+    # 3. FILE SIZE
     if size_a > size_b:
         score_a += 1
         reasons.append("Left file is larger")
@@ -448,6 +498,7 @@ def analyze_winner(asset_a, asset_b, sharp_a=0, sharp_b=0, bright_a=0, bright_b=
         score_b += 1
         reasons.append("Right file is larger")
     
+    # 4. VIDEO DURATION / PHOTO FORMAT
     if is_video:
         if str(dur_a) > str(dur_b):
              score_a += 3
@@ -479,6 +530,7 @@ def render_comparison_row(label, val_a, val_b, better="none"):
     return f"""<tr><td class='{class_a}' style='text-align:right;'>{val_a}</td><td class='label' style='text-align:center;'>{label}</td><td class='{class_b}' style='text-align:left;'>{val_b}</td></tr>"""
 
 def inject_hotkey_script(winner):
+    """ Injects JS to map Enter/Space to the winner's button """
     target_text = "Keep Left" if winner == "left" else "Keep Right" if winner == "right" else ""
     if target_text:
         js = f"""
@@ -498,7 +550,6 @@ def inject_hotkey_script(winner):
         st.components.v1.html(js, height=0, width=0)
 
 # --- 7. MAIN UI ---
-# Global Placeholder for animations
 main_placeholder = st.empty()
 
 st.title("🛡️ Duplicate Destroyer")
@@ -507,6 +558,7 @@ with st.sidebar:
     st.header("Configuration")
     
     if not st.session_state.connected:
+        # LOGIN SCREEN
         saved_config = load_config()
         default_url = saved_config.get("url", "http://192.168.0.186:30041")
         default_key = saved_config.get("key", "")
@@ -515,7 +567,6 @@ with st.sidebar:
             immich_url = st.text_input("Server URL", value=default_url)
             api_key = st.text_input("API Key", value=default_key, type="password")
             save_creds = st.checkbox("Save Details (Securely)", value=True)
-            
             submitted = st.form_submit_button("🔌 Connect to Immich")
             
             if submitted:
@@ -532,31 +583,28 @@ with st.sidebar:
                     else:
                         st.error(result)
     else:
+        # LOGGED IN
         st.markdown(f"<div class='status-connected'>🟢 Connected</div>", unsafe_allow_html=True)
         st.caption(f"Server: {st.session_state.auth_config.get('url')}")
         
-        if st.button("❌ Disconnect & Clear", type="primary"):
+        if st.button("❌ Disconnect", type="primary"):
             handle_logout()
             st.rerun()
             
         st.divider()
-        st.header("Scanner Settings")
-        
-        scan_mode = st.radio("Scan Mode", ["Photos 📷", "Videos 🎥"], index=0)
+        st.header("Scanner")
+        scan_mode = st.radio("Mode", ["Photos 📷", "Videos 🎥"], index=0)
         asset_type = "IMAGE" if "Photos" in scan_mode else "VIDEO"
-        st.session_state['scan_mode'] = scan_mode # Store for main view access
-        
-        fetch_limit = st.number_input("Scan Limit", 100, 50000, 500, step=100)
+        st.session_state['scan_mode'] = scan_mode
+        fetch_limit = st.number_input("Limit", 100, 50000, 500, step=100)
         sensitivity = st.slider("Strictness", 0, 10, 7)
-        calc_threshold = 14 - sensitivity
-        st.caption(f"Hash Threshold: {calc_threshold} (Lower = More Strict)")
+        st.caption(f"Hash Threshold: {14 - sensitivity}")
         
         if st.button("🚀 Start Scan", type="primary", on_click=lambda: [st.session_state.update(scanned=False, matches=[], kill_list=[])]):
-            
             clean_url = st.session_state.auth_config['url']
             api_key = st.session_state.auth_config['key']
             
-            # --- ANIMATION IN MAIN AREA ---
+            # Show Animation
             with main_placeholder.container():
                  st.markdown("""
                  <div class="scanner-box">
@@ -568,25 +616,25 @@ with st.sidebar:
             status = st.status(f"Scanning {scan_mode}...", expanded=True)
             
             try:
+                # 1. Fetch Metadata
                 url = f"{clean_url}/api/asset?take={fetch_limit}&order=desc&type={asset_type}"
                 r = HTTP.get(url, headers=get_headers(api_key), timeout=20)
                 if r.status_code != 200:
                     url = f"{clean_url}/api/search/metadata"
                     r = HTTP.post(url, json={"size": fetch_limit, "order": "desc", "type": asset_type}, headers=get_headers(api_key))
                 
-                try:
-                    assets = r.json()
-                except:
-                    st.error("API returned invalid data (likely HTML). Check URL/Proxy settings.")
+                try: assets = r.json()
+                except: 
+                    st.error("API Error: Server returned non-JSON.") 
                     st.stop()
 
                 if isinstance(assets, dict): assets = assets.get('items', []) or assets.get('assets', {}).get('items', [])
-                
                 if not assets:
-                    st.warning("No assets found! Check your fetch limit or Immich collection.")
+                    st.warning("No assets found.")
                     st.stop()
 
-                bar = status.progress(0, "Analyzing content...")
+                # 2. Parallel Hashing
+                bar = status.progress(0, "Analyzing...")
                 valid_hashes = []
                 with ThreadPoolExecutor(max_workers=8) as executor: 
                     futures = [executor.submit(fetch_and_hash, a, clean_url, api_key) for a in assets]
@@ -595,15 +643,14 @@ with st.sidebar:
                         if res: valid_hashes.append(res)
                         bar.progress((i+1)/len(assets))
                 
-                status.write("Finding duplicates...")
+                # 3. Compare Hashes
+                status.write("Comparing...")
                 records = [{"aid":h[0], "ph":h[1], "dh":h[2], "ph_int":int(str(h[1]), 16), "asset":h[3]} for h in valid_hashes]
                 records.sort(key=lambda x: x["ph_int"])
-                
                 duplicates = []
-                PH_THR = 14 - sensitivity 
+                PH_THR = 14 - sensitivity # Higher Strictness = Lower Threshold
                 if PH_THR < 2: PH_THR = 2
                 WINDOW_SIZE = 200 
-                
                 for i in range(len(records)):
                     for j in range(i+1, min(len(records), i + WINDOW_SIZE)):
                         r1, r2 = records[i], records[j]
@@ -612,20 +659,18 @@ with st.sidebar:
                 
                 st.session_state.matches = duplicates
                 st.session_state.scanned = True
-                
                 main_placeholder.empty()
-                status.update(label="Scan Complete!", state="complete", expanded=False)
+                status.update(label="Complete!", state="complete", expanded=False)
                 st.rerun()
-                
             except Exception as e:
-                st.error(f"Error during scan: {str(e)}")
+                st.error(str(e))
 
 # Logic Branching for Main UI
 if not st.session_state.connected:
-    main_placeholder.info("👈 Please **Connect** to your Immich server in the sidebar to begin.")
+    main_placeholder.info("👈 Please **Connect** to your Immich server in the sidebar.")
     
 elif st.session_state.scanned:
-    tab1, tab2 = st.tabs([f"🔍 Review Pairs ({len(st.session_state.matches)})", f"🗑️ Kill List ({len(st.session_state.kill_list)})"])
+    tab1, tab2 = st.tabs([f"🔍 Review ({len(st.session_state.matches)})", f"🗑️ Kill List ({len(st.session_state.kill_list)})"])
     
     with tab1:
         if not st.session_state.matches:
@@ -665,110 +710,76 @@ elif st.session_state.scanned:
             w1, h1, mp1, s1, fmt1, dur1 = get_meta_safe(a1)
             w2, h2, mp2, s2, fmt2, dur2 = get_meta_safe(a2)
 
+            # --- SINGLE WINDOW UI ---
             col_head_1, col_head_2 = st.columns(2)
             with col_head_1:
-                if winner == "left":
-                    st.markdown("<div class='winner-badge'>🏆 RECOMMENDED KEEP</div>", unsafe_allow_html=True)
-                elif winner == "equal":
-                    st.markdown("<div class='identical-badge'>⚖️ BALANCED</div>", unsafe_allow_html=True)
+                if winner == "left": st.markdown("<div class='winner-badge'>🏆 RECOMMENDED</div>", unsafe_allow_html=True)
+                elif winner == "equal": st.markdown("<div class='identical-badge'>⚖️ BALANCED</div>", unsafe_allow_html=True)
             with col_head_2:
-                if winner == "right":
-                    st.markdown("<div class='winner-badge'>🏆 RECOMMENDED KEEP</div>", unsafe_allow_html=True)
-                elif winner == "equal":
-                    st.markdown("<div class='identical-badge'>⚖️ BALANCED</div>", unsafe_allow_html=True)
+                if winner == "right": st.markdown("<div class='winner-badge'>🏆 RECOMMENDED</div>", unsafe_allow_html=True)
+                elif winner == "equal": st.markdown("<div class='identical-badge'>⚖️ BALANCED</div>", unsafe_allow_html=True)
 
             c1, c2 = st.columns(2)
             with c1:
                 if i1: st.image(i1, use_container_width=True, caption=f"Sharpness: {sharp1}" if "Photos" in st.session_state.get('scan_mode', 'Photos') else None)
-                else: st.warning("Preview unavailable")
-                st.caption(f"📅 {a1.get('fileCreatedAt', '')[:10]} | 📄 {a1.get('originalFileName')}")
-
             with c2:
                 if i2: st.image(i2, use_container_width=True, caption=f"Sharpness: {sharp2}" if "Photos" in st.session_state.get('scan_mode', 'Photos') else None)
-                else: st.warning("Preview unavailable")
-                st.caption(f"📅 {a2.get('fileCreatedAt', '')[:10]} | 📄 {a2.get('originalFileName')}")
 
-            st.markdown("### Technical Comparison")
-            res_better = "left" if (w1*h1) > (w2*h2) else "right" if (w2*h2) > (w1*h1) else "equal"
-            size_better = "left" if s1 > s2 else "right" if s2 > s1 else "equal"
-            sharp_better = "left" if sharp1 > sharp2 * 1.1 else "right" if sharp2 > sharp1 * 1.1 else "equal"
-            
-            rows = ""
-            rows += render_comparison_row("Dimensions", f"{w1} x {h1}", f"{w2} x {h2}", res_better)
-            
-            # Need to detect scan mode from session state or pass it down
-            current_scan_mode = "Photos" # Default fallback
-            # We can't access sidebar widget value directly here easily unless we stored it in session state
-            # Assuming photo mode logic unless video explicitly selected
-            if "VIDEO" in a1.get('type', 'IMAGE'):
-                 dur_better = "left" if str(dur1) > str(dur2) else "right" if str(dur2) > str(dur1) else "equal"
-                 rows += render_comparison_row("Duration", dur1, dur2, dur_better)
-            else:
-                rows += render_comparison_row("Megapixels", f"{mp1} MP", f"{mp2} MP", res_better)
-                rows += render_comparison_row("Sharpness", f"{sharp1}", f"{sharp2}", sharp_better)
-
-            rows += render_comparison_row("File Size", f"{s1/1024/1024:.2f} MB", f"{s2/1024/1024:.2f} MB", size_better)
-            rows += render_comparison_row("Format", fmt1, fmt2, "equal")
-            
-            st.markdown(f"""<table class="comp-table">{rows}</table>""", unsafe_allow_html=True)
-
-            if reasons:
-                with st.expander(" Why this recommendation?", expanded=True):
-                    for r in reasons: st.info(f"ℹ️ {r}")
-            elif winner == "equal":
-                st.info("ℹ️ These files have balanced specs. Please review visually.")
-            
-            inject_hotkey_script(winner)
-
+            # --- ACTION BUTTONS (Placed Directly Below Images) ---
             st.markdown("<br>", unsafe_allow_html=True)
             b1, b2, b3, b4 = st.columns([1.5, 1, 1, 1.5])
             
-            if b1.button("⬅️ KEEP LEFT\n(Delete Right)", type="primary" if winner=="left" else "secondary"):
+            if b1.button("⬅️ KEEP LEFT", type="primary" if winner=="left" else "secondary"):
                 st.session_state.matches.pop(0)
                 st.session_state.kill_list.append(a2['id'])
                 st.rerun()
-                
-            if b4.button("➡️ KEEP RIGHT\n(Delete Left)", type="primary" if winner=="right" else "secondary"):
+            if b4.button("➡️ KEEP RIGHT", type="primary" if winner=="right" else "secondary"):
                 st.session_state.matches.pop(0)
                 st.session_state.kill_list.append(a1['id'])
                 st.rerun()
-                
-            if b2.button("🤷 SKIP\n(Keep Both)"):
+            if b2.button("🤷 SKIP"):
                 st.session_state.matches.pop(0)
+                st.rerun()
+            if b3.button("🗑️ BOTH"):
+                st.session_state.matches.pop(0)
+                st.session_state.kill_list.append(a1['id'])
+                st.session_state.kill_list.append(a2['id'])
                 st.rerun()
 
-            if b3.button("🗑️ DELETE\nBOTH"):
-                st.session_state.matches.pop(0)
-                st.session_state.kill_list.append(a1['id'])
-                st.session_state.kill_list.append(a2['id'])
-                st.rerun()
+            # --- DATA BELOW BUTTONS (For Detail Check) ---
+            st.divider()
+            rows = render_comparison_row("Dimensions", f"{w1} x {h1}", f"{w2} x {h2}", "left" if (w1*h1) > (w2*h2) else "right" if (w2*h2) > (w1*h1) else "equal")
+            if "VIDEO" in a1.get('type', 'IMAGE'):
+                 rows += render_comparison_row("Duration", dur1, dur2, "left" if str(dur1) > str(dur2) else "right" if str(dur2) > str(dur1) else "equal")
+            else:
+                rows += render_comparison_row("Megapixels", f"{mp1} MP", f"{mp2} MP", "left" if mp1 > mp2 else "right" if mp2 > mp1 else "equal")
+                rows += render_comparison_row("Sharpness", f"{sharp1}", f"{sharp2}", "left" if sharp1 > sharp2 * 1.1 else "right" if sharp2 > sharp1 * 1.1 else "equal")
+            rows += render_comparison_row("File Size", f"{s1/1024/1024:.2f} MB", f"{s2/1024/1024:.2f} MB", "left" if s1 > s2 else "right" if s2 > s1 else "equal")
+            st.markdown(f"""<table class="comp-table">{rows}</table>""", unsafe_allow_html=True)
+
+            inject_hotkey_script(winner)
 
     with tab2:
         if st.session_state.kill_list:
             st.markdown(f"### 🗑️ Pending Deletion: {len(st.session_state.kill_list)} items")
             st.dataframe(st.session_state.kill_list, use_container_width=True)
-            
-            if st.button("🔥 CONFIRM & DELETE ALL", type="primary"):
+            if st.button("🔥 CONFIRM DELETE", type="primary"):
                 clean_url = st.session_state.auth_config['url']
                 api_key = st.session_state.auth_config['key']
                 headers = get_headers(api_key)
                 payload = {"ids": st.session_state.kill_list}
                 try:
                     res = HTTP.delete(f"{clean_url}/api/assets", json=payload, headers=headers)
-                    if res.status_code == 404:
-                         res = HTTP.delete(f"{clean_url}/api/asset", json=payload, headers=headers)
-
+                    if res.status_code == 404: res = HTTP.delete(f"{clean_url}/api/asset", json=payload, headers=headers)
                     if res.status_code in [200, 201, 204]:
                         st.balloons()
-                        st.success(f"Successfully deleted {len(st.session_state.kill_list)} duplicates!")
+                        st.success("Deleted!")
                         st.session_state.kill_list = []
                         st.rerun()
-                    else:
-                        st.error(f"Failed: {res.text}")
-                except Exception as e:
-                    st.error(str(e))
+                    else: st.error(f"Failed: {res.text}")
+                except Exception as e: st.error(str(e))
         else:
-            st.info("Kill list is empty. Go review some duplicates!")
+            st.info("Kill list is empty.")
 else:
     if st.session_state.connected:
-        main_placeholder.info("👆 Configure your scan settings in the sidebar and click **Start Scan**.")
+        main_placeholder.info("👆 Start a scan in the sidebar.")
