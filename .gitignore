@@ -1,0 +1,8 @@
+﻿.immich_config.json
+prod_session.json
+destroyer.log
+__pycache__/
+dist/
+build/
+*.spec
+temp_thumbs/
